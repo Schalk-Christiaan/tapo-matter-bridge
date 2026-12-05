@@ -1,20 +1,20 @@
 // Tapo Matter Bridge: a Matter light per S200B button that the Tapo hub is bound to.
 // A bound S200B sends Toggle on a press and Step on each turn click; each command
-// becomes a tapo_button_matter event in Home Assistant. Double presses never come
-// over Matter: the hub only records them in its own log, which this add-on reads
-// over KLAP when the Tapo login is set.
+// becomes a tapo_button_matter event in Home Assistant. Presses in quick succession
+// count as one double or triple press (the button's own double press must be off).
 import { Endpoint, ServerNode, VendorId } from "@matter/main";
 import { DimmableLightDevice } from "@matter/main/devices";
 import { LevelControlServer, OnOffServer } from "@matter/main/behaviors";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { klap } from "./klap.mjs";
 
 const MATTER_WS = process.env.MATTER_WS ?? "ws://127.0.0.1:5580/ws"; // HA's Matter Server add-on
 const HA_EVENT = process.env.HA_EVENT_URL ?? "http://supervisor/core/api/events/tapo_button_matter";
 const STATE = `${process.env.MATTER_STORAGE_PATH ?? "."}/bridge.json`;
 const OPTIONS = process.env.OPTIONS_PATH ?? "/data/options.json"; // add-on settings from HA
 const DIMMER_SWITCH = 260;
+const opt = existsSync(OPTIONS) ? JSON.parse(readFileSync(OPTIONS, "utf8")) : {};
+const WINDOW = opt.press_window_ms ?? 400; // longest gap between presses of one double press
 
 const send = (serial, kind, degrees) =>
   fetch(HA_EVENT, {
@@ -23,9 +23,20 @@ const send = (serial, kind, degrees) =>
     body: JSON.stringify({ serial: serial.toUpperCase(), kind, degrees }),
   }).then(r => r.ok || console.error("HA event failed", r.status), e => console.error("HA event failed", e.message));
 
+// Each press waits WINDOW for a next one; the count then decides the kind
+const KINDS = ["single_press", "double_press", "triple_press"];
+const presses = new Map();
+const press = serial => {
+  const p = presses.get(serial) ?? { n: 0 };
+  clearTimeout(p.timer);
+  p.n++;
+  p.timer = setTimeout(() => { presses.delete(serial); send(serial, KINDS[Math.min(p.n, 3) - 1]); }, WINDOW);
+  presses.set(serial, p);
+};
+
 class PressServer extends OnOffServer {
   toggle() {
-    send(this.endpoint.id, "single_press");
+    press(this.endpoint.id);
     return super.toggle();
   }
 }
@@ -73,16 +84,13 @@ const state = existsSync(STATE) ? JSON.parse(readFileSync(STATE, "utf8")) : {};
 const matter = await matterServer(MATTER_WS);
 
 // The hub's buttons: bridged endpoints of type Dimmer Switch, named by serial (= the button's MAC)
-const buttons = [];
-for (const node of await matter.call("get_nodes")) {
-  if (node.node_id === state.nodeId) continue;
+const findButtons = nodes => nodes.filter(n => n.node_id !== state.nodeId).flatMap(node => {
   const a = node.attributes;
-  for (const key of Object.keys(a).filter(k => k.endsWith("/29/0"))) {
-    const ep = Number(key.split("/")[0]);
-    if (a[key].some(t => t["0"] === DIMMER_SWITCH) && a[`${ep}/57/15`])
-      buttons.push({ hub: node.node_id, ep, serial: a[`${ep}/57/15`].toLowerCase(), name: a[`${ep}/57/5`] });
-  }
-}
+  return Object.keys(a).filter(k => k.endsWith("/29/0")).map(k => Number(k.split("/")[0]))
+    .filter(ep => a[`${ep}/29/0`].some(t => t["0"] === DIMMER_SWITCH) && a[`${ep}/57/15`])
+    .map(ep => ({ hub: node.node_id, ep, serial: a[`${ep}/57/15`].toLowerCase(), name: a[`${ep}/57/5`] }));
+});
+const buttons = findButtons(await matter.call("get_nodes"));
 if (!buttons.length) throw new Error("No Tapo buttons in Matter: add the Tapo hub to HA's Matter first");
 
 const node = await ServerNode.create({
@@ -120,7 +128,6 @@ await matter.call("write_attribute", {
   value: [...admins, { privilege: 3, authMode: 2, subjects: hubs, targets: null }],
 });
 
-// ponytail: a button added later needs an add-on restart to get its endpoint and binding
 for (const b of buttons) {
   const target = { node: state.nodeId, group: null, endpoint: endpoints.get(b.serial).number };
   await matter.call("set_node_binding", {
@@ -132,35 +139,18 @@ for (const b of buttons) {
 matter.close();
 console.log("Ready");
 
-// Double presses: poll each button's trigger log on the hub
-const opt = existsSync(OPTIONS) ? JSON.parse(readFileSync(OPTIONS, "utf8")) : {};
-if (!opt.tapo_hub || !opt.tapo_username || !opt.tapo_password) {
-  console.log("No Tapo hub login in the settings: double presses off");
-} else {
-  for (;;) {
-    try {
-      const req = await klap(opt.tapo_hub, opt.tapo_username, opt.tapo_password);
-      const kids = (await req("get_child_device_list", { start_index: 0 })).child_device_list;
-      const watch = kids.filter(c => endpoints.has(c.mac?.toLowerCase()));
-      const logs = async c => (await req("control_child", {
-        device_id: c.device_id, requestData: { method: "get_trigger_logs", params: { start_id: 0 } },
-      })).responseData.result.logs ?? [];
-      const last = new Map();
-      for (const c of watch) last.set(c.device_id, Math.max(0, ...(await logs(c)).map(e => e.id)));
-      console.log(`Reading double presses from the hub log of ${watch.length} buttons`);
-      for (;;) {
-        for (const c of watch) {
-          // ponytail: only the newest 10 entries; 10+ log entries per button in one poll would drop some
-          const fresh = (await logs(c)).filter(e => e.id > last.get(c.device_id));
-          if (!fresh.length) continue;
-          last.set(c.device_id, Math.max(...fresh.map(e => e.id)));
-          for (const e of fresh) if (e.event === "doubleClick") send(c.mac, "double_press");
-        }
-        await sleep(200);
-      }
-    } catch (e) {
-      console.error("Tapo hub:", e.message, "- retrying in 10 s");
-      await sleep(10_000);
-    }
-  }
-}
+// A button added to (or taken off) the hub: restart, which gives it its endpoint and binding
+const serials = buttons.map(b => b.serial).sort().join();
+setInterval(async () => {
+  try {
+    const m = await matterServer(MATTER_WS);
+    const now = findButtons(await m.call("get_nodes"));
+    m.close();
+    if (!now.length || now.map(b => b.serial).sort().join() === serials) return;
+    console.log("The hub's buttons changed: restarting");
+    await fetch("http://supervisor/addons/self/restart", {
+      method: "POST", headers: { Authorization: `Bearer ${process.env.SUPERVISOR_TOKEN}` },
+    });
+  } catch (e) { console.error("Button check:", e.message); }
+}, 60_000);
+

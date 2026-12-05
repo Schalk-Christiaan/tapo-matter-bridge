@@ -29,7 +29,7 @@ Restart the add-on after adding a button to the hub.
 | Field | Value |
 |---|---|
 | `serial` | the button's serial (its MAC), e.g. `EC750C8999FB` |
-| `kind` | `single_press`, `double_press`, `rotate_right` or `rotate_left` |
+| `kind` | `single_press`, `double_press`, `triple_press`, `rotate_right` or `rotate_left` |
 | `degrees` | turns only: degrees for this click, negative to the left |
 
 ```yaml
@@ -44,7 +44,7 @@ actions:
 
 ## Double presses
 
-The S200B doesn't send double presses over Matter; the hub only records them in its own log.
-To get them, fill in the add-on settings: the hub's IP address and your Tapo account login,
-and turn on **Third-Party Compatibility** in the Tapo app (Me → Tapo Lab). The add-on then reads
-the log locally over KLAP, about 1 s after the press. Leave the settings empty to skip it.
+The add-on counts presses itself: presses less than **press_window_ms** (default 400) apart
+make one `double_press` or `triple_press`. A single press therefore comes that long after the press.
+Turn the button's own double press **off** in the Tapo app: while it is on, the hub keeps
+double presses to itself and sends nothing over Matter.
