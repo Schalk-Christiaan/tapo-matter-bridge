@@ -1,4 +1,4 @@
-name: Tapo Matter Bridge
+name: Tapo Matter Bridge (toets)
 version: "3.0.0"
 slug: tapo_matter_bridge
 description: Tapo S200B presses and turns in Home Assistant, straight from the Tapo hub over Matter
@@ -13,7 +13,7 @@ hassio_api: true
 ingress: true
 ingress_port: 8541
 panel_icon: mdi:gesture-tap-button
-panel_title: Tapo buttons
+panel_title: Tapo buttons (toets)
 options:
   press_window_ms: 400
 schema:
